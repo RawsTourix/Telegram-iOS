@@ -23,7 +23,7 @@ jobs:
           xcodebuild -version
           xcrun simctl list runtimes
           df -h .
-          xcrun swiftc -frontend -parse submodules/WebUI/Sources/WebAppController.swift
+          xcrun --sdk iphonesimulator swiftc -frontend -parse submodules/WebUI/Sources/WebAppController.swift
       - name: Type-check the callback against UIKit and WebKit
         run: |
           python3 - <<'PY'
@@ -41,7 +41,7 @@ jobs:
               func install() {
           """ + src[start:end] + "\n    }\n}\n")
           PY
-          xcrun swiftc -typecheck -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -target arm64-apple-ios15.0-simulator /tmp/ScrollTop.swift
+          xcrun --sdk iphonesimulator swiftc -typecheck -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -target arm64-apple-ios15.0-simulator /tmp/ScrollTop.swift
       - name: Run callback on an actual WKWebView in iPhone Simulator
         run: |
           set -euo pipefail
@@ -59,6 +59,7 @@ jobs:
               var window: UIWindow?
               let harness = Harness()
               func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+                  report("launch")
                   let win = UIWindow(frame: UIScreen.main.bounds)
                   window = win
                   let view = WKWebView(frame: win.bounds)
@@ -72,33 +73,63 @@ jobs:
                   view.navigationDelegate = self
                   view.scrollView.contentInsetAdjustmentBehavior = .never
                   view.scrollView.contentInset.top = 25
-                  view.loadHTMLString("<meta name='viewport' content='width=device-width, initial-scale=1'><div style='width:2000px;height:5000px'>fixture</div>",baseURL:nil)
+                  view.loadHTMLString("<meta name='viewport' content='width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1'><div style='width:2000px;height:5000px'>fixture</div>",baseURL:nil)
                   return true
               }
+              func report(_ message: String) {
+                  let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("report.txt")
+                  let previous = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+                  try! (previous + message + "\n").write(to: file, atomically: true, encoding: .utf8)
+              }
               func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-                  DispatchQueue.main.asyncAfter(deadline: .now()+0.6) {
-                      let scroll = webView.scrollView
-                      scroll.setContentOffset(CGPoint(x: 40, y: 640), animated: false)
-                      precondition(scroll.contentOffset.y > 500 && scroll.contentOffset.x > 20)
-                      let x = scroll.contentOffset.x
-                      self.harness.scrollToTop?()
-                      DispatchQueue.main.asyncAfter(deadline: .now()+1.2) {
-                          precondition(abs(scroll.contentOffset.y + 25) < 1 && abs(scroll.contentOffset.x - x) < 1)
-                          self.harness.scrollToTop?()
-                          precondition(abs(scroll.contentOffset.y + 25) < 1)
-                          print("PASS WKWebView scroll callback")
-                          fflush(stdout)
-                          exit(0)
-                      }
+                  report("loaded")
+                  prepare(webView.scrollView, 100)
+              }
+              func prepare(_ scroll: UIScrollView, _ remaining: Int) {
+                  if scroll.contentSize.height < 2000 || scroll.contentSize.width < scroll.bounds.width + 50 {
+                      guard remaining > 0 else { report("FAIL layout \(scroll.contentSize)"); return }
+                      DispatchQueue.main.asyncAfter(deadline: .now()+0.25) { self.prepare(scroll, remaining-1) }
+                      return
                   }
+                  scroll.setContentOffset(CGPoint(x: 40, y: 640), animated: false)
+                  DispatchQueue.main.asyncAfter(deadline: .now()+0.5) {
+                      let x = scroll.contentOffset.x
+                      self.report("before \(scroll.contentOffset) size \(scroll.contentSize) inset \(scroll.adjustedContentInset)")
+                      guard scroll.contentOffset.y > 500 && x > 20 else { self.report("FAIL initial position"); return }
+                      self.harness.scrollToTop?()
+                      self.check(scroll, x, 100)
+                  }
+              }
+              func check(_ scroll: UIScrollView, _ x: CGFloat, _ remaining: Int) {
+                  if abs(scroll.contentOffset.y + 25) < 1 && abs(scroll.contentOffset.x - x) < 1 {
+                      report("after \(scroll.contentOffset)")
+                      harness.scrollToTop?()
+                      guard abs(scroll.contentOffset.y + 25) < 1 else {report("FAIL repeated request");return}
+                      report("PASS WKWebView scroll callback")
+                  } else if remaining > 0 {
+                      DispatchQueue.main.asyncAfter(deadline: .now()+0.2) { self.check(scroll, x, remaining-1) }
+                  } else { report("FAIL final position \(scroll.contentOffset)") }
               }
           }
           UIApplicationMain(CommandLine.argc, CommandLine.unsafeArgv, nil, NSStringFromClass(App.self))
           SWIFT
-          xcrun swiftc -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -target arm64-apple-ios15.0-simulator ScrollTop.swift main.swift -o Check.app/Check
+          xcrun --sdk iphonesimulator swiftc -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -target arm64-apple-ios15.0-simulator ScrollTop.swift main.swift -o Check.app/Check
           codesign --force --sign - Check.app
           device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys;print(next(d["udid"] for group in json.load(sys.stdin)["devices"].values() for d in group if d["name"].startswith("iPhone")))')
           xcrun simctl bootstatus "$device" -b
           xcrun simctl install "$device" Check.app
-          xcrun simctl launch --console "$device" org.example.ScrollTopCheck | tee output.log
-          grep -F 'PASS WKWebView scroll callback' output.log
+          report="$(xcrun simctl get_app_container "$device" org.example.ScrollTopCheck data)/Documents/report.txt"
+          for attempt in 1 2; do
+            xcrun simctl launch --terminate-running-process "$device" org.example.ScrollTopCheck
+            for _ in {1..45}; do
+              if test -f "$report" && grep -Eq 'PASS|FAIL' "$report"; then
+                cat "$report"
+                grep -q 'PASS WKWebView scroll callback' "$report"
+                exit 0
+              fi
+              sleep 2
+            done
+            cat "$report" || true
+          done
+          ls -lt ~/Library/Logs/DiagnosticReports/Check* || true
+          exit 1
