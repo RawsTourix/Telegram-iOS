@@ -1,0 +1,59 @@
+name: Mini App scroll-to-top (iOS)
+on:
+  push:
+    branches: [ci/mini-app-scroll-to-top]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mini-app-scroll-top
+  cancel-in-progress: true
+jobs:
+  webui:
+    if: github.repository == 'RawsTourix/Telegram-iOS'
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check toolchain and parse the patched source
+        run: |
+          set -eu
+          sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
+          xcodebuild -version
+          xcrun simctl list runtimes
+          df -h .
+          xcrun swiftc -frontend -parse submodules/WebUI/Sources/WebAppController.swift
+      - name: Type-check the callback against UIKit and WebKit
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          src = Path('submodules/WebUI/Sources/WebAppController.swift').read_text()
+          start = src.index('        self.scrollToTop = { [weak self] in')
+          end = src.index('\n        }', start) + len('\n        }')
+          Path('/tmp/ScrollTop.swift').write_text("""
+          import UIKit
+          import WebKit
+          @MainActor final class Harness {
+              var controllerNode: Harness { self }
+              var webView: WKWebView?
+              var scrollToTop: (() -> Void)?
+              func install() {
+          """ + src[start:end] + "\n    }\n}\n")
+          PY
+          xcrun swiftc -typecheck -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -target arm64-apple-ios15.0-simulator /tmp/ScrollTop.swift
+      - name: Fetch public dependencies
+        run: |
+          git config submodule.submodules/TgVoipWebrtc/tgcalls.url https://github.com/TelegramMessenger/tgcalls.git
+          git submodule update --init --recursive --depth 1 --jobs 4
+      - name: Build WebUI for the arm64 simulator
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          cfg = json.loads(Path('build-system/template_minimal_development_configuration.json').read_text())
+          cfg.update(bundle_id="org.example.ScrollTopCheck", api_id="1", api_hash="0"*32, team_id="0000000000")
+          Path('/tmp/unsigned.json').write_text(json.dumps(cfg))
+          PY
+          python3 build-system/Make/Make.py build --configurationPath=/tmp/unsigned.json --xcodeManagedCodesigning --buildNumber=1 --configuration=debug_sim_arm64 --target=//submodules/WebUI:WebUI
