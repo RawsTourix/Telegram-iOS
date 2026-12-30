@@ -1,0 +1,73 @@
+name: Swift scroll callback logic
+on:
+  push:
+    branches: [ci/scroll-logic]
+permissions:
+  contents: read
+jobs:
+  logic:
+    if: github.repository == 'RawsTourix/Telegram-iOS'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Parse WebAppController and run extracted closure with a scroll view test double
+        run: |
+          swift --version
+          swiftc -frontend -parse submodules/WebUI/Sources/WebAppController.swift
+          python3 - <<'PY'
+          from pathlib import Path
+          src = Path('submodules/WebUI/Sources/WebAppController.swift').read_text()
+          start = src.index('        self.scrollToTop = { [weak self] in')
+          end = src.index('\n        }', start) + len('\n        }')
+          Path('/tmp/main.swift').write_text("""
+          import Foundation
+          final class Scroll {
+              var contentOffset = CGPoint(x: 42, y: 640)
+              var adjustedContentInset = Inset(top: 25)
+              struct Inset { var top: CGFloat }
+              var calls = 0
+              func setContentOffset(_ offset: CGPoint, animated: Bool) {
+                  precondition(animated)
+                  calls += 1
+                  contentOffset = offset
+              }
+          }
+          final class View { let scrollView = Scroll() }
+          final class Harness {
+              var controllerNode: Harness { self }
+              var webView: View?
+              var scrollToTop: (() -> Void)?
+              func install() {
+          """ + src[start:end] + """
+              }
+          }
+          var host: Harness? = Harness()
+          weak var weakHost = host
+          host!.install()
+          let top = host!.scrollToTop!
+          top()
+          let first = View()
+          host!.webView = first
+          top()
+          precondition(first.scrollView.contentOffset == CGPoint(x: 42, y: -25))
+          top()
+          precondition(first.scrollView.calls == 1)
+          first.scrollView.contentOffset.y = -30
+          top()
+          precondition(first.scrollView.calls == 1)
+          let next = View()
+          next.scrollView.adjustedContentInset.top = 0
+          host!.webView = next
+          top()
+          precondition(next.scrollView.contentOffset == CGPoint(x: 42, y: 0))
+          host = nil
+          precondition(weakHost == nil)
+          top()
+          print("PASS nil, top inset, horizontal position, animation, repeated tap, overscroll, replaced view, deallocation")
+          """)
+          PY
+          swiftc /tmp/main.swift -o /tmp/logic
+          /tmp/logic
