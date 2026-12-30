@@ -1,0 +1,104 @@
+name: Mini App scroll simulator
+on:
+  push:
+    branches: [ci/scroll-simulator]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ios-scroll-simulator
+  cancel-in-progress: true
+jobs:
+  simulator:
+    if: github.repository == 'RawsTourix/Telegram-iOS'
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check toolchain and parse the patched source
+        run: |
+          set -eu
+          xcodebuild -version
+          xcrun simctl list runtimes
+          df -h .
+          xcrun swiftc -frontend -parse submodules/WebUI/Sources/WebAppController.swift
+      - name: Type-check the callback against UIKit and WebKit
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          src = Path('submodules/WebUI/Sources/WebAppController.swift').read_text()
+          start = src.index('        self.scrollToTop = { [weak self] in')
+          end = src.index('\n        }', start) + len('\n        }')
+          Path('/tmp/ScrollTop.swift').write_text("""
+          import UIKit
+          import WebKit
+          @MainActor final class Harness {
+              var controllerNode: Harness { self }
+              var webView: WKWebView?
+              var scrollToTop: (() -> Void)?
+              func install() {
+          """ + src[start:end] + "\n    }\n}\n")
+          PY
+          xcrun swiftc -typecheck -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -target arm64-apple-ios15.0-simulator /tmp/ScrollTop.swift
+      - name: Run callback on an actual WKWebView in iPhone Simulator
+        run: |
+          set -euo pipefail
+          cd /tmp
+          mkdir Check.app
+          python3 - <<'PY'
+          import plistlib
+          with open("Check.app/Info.plist","wb") as f:
+              plistlib.dump(dict(CFBundleIdentifier="org.example.ScrollTopCheck",CFBundleExecutable="Check",CFBundleName="Check",CFBundlePackageType="APPL",CFBundleVersion="1",CFBundleShortVersionString="1.0",MinimumOSVersion="15.0",UILaunchScreen={},UIDeviceFamily=[1]),f)
+          PY
+          cat > main.swift <<'SWIFT'
+          import UIKit
+          import WebKit
+          final class App: UIResponder, UIApplicationDelegate, WKNavigationDelegate {
+              var window: UIWindow?
+              let harness = Harness()
+              func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+                  let win = UIWindow(frame: UIScreen.main.bounds)
+                  window = win
+                  let view = WKWebView(frame: win.bounds)
+                  let controller = UIViewController()
+                  controller.view = view
+                  win.rootViewController = controller
+                  win.makeKeyAndVisible()
+                  harness.install()
+                  harness.scrollToTop?()
+                  harness.webView = view
+                  view.navigationDelegate = self
+                  view.scrollView.contentInsetAdjustmentBehavior = .never
+                  view.scrollView.contentInset.top = 25
+                  view.loadHTMLString("<meta name='viewport' content='width=device-width, initial-scale=1'><div style='width:2000px;height:5000px'>fixture</div>",baseURL:nil)
+                  return true
+              }
+              func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                  DispatchQueue.main.asyncAfter(deadline: .now()+0.6) {
+                      let scroll = webView.scrollView
+                      scroll.setContentOffset(CGPoint(x: 40, y: 640), animated: false)
+                      precondition(scroll.contentOffset.y > 500 && scroll.contentOffset.x > 20)
+                      let x = scroll.contentOffset.x
+                      self.harness.scrollToTop?()
+                      DispatchQueue.main.asyncAfter(deadline: .now()+1.2) {
+                          precondition(abs(scroll.contentOffset.y + 25) < 1 && abs(scroll.contentOffset.x - x) < 1)
+                          self.harness.scrollToTop?()
+                          precondition(abs(scroll.contentOffset.y + 25) < 1)
+                          print("PASS WKWebView scroll callback")
+                          fflush(stdout)
+                          exit(0)
+                      }
+                  }
+              }
+          }
+          UIApplicationMain(CommandLine.argc, CommandLine.unsafeArgv, nil, NSStringFromClass(App.self))
+          SWIFT
+          xcrun swiftc -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -target arm64-apple-ios15.0-simulator ScrollTop.swift main.swift -o Check.app/Check
+          codesign --force --sign - Check.app
+          device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys;print(next(d["udid"] for group in json.load(sys.stdin)["devices"].values() for d in group if d["name"].startswith("iPhone")))')
+          xcrun simctl bootstatus "$device" -b
+          xcrun simctl install "$device" Check.app
+          xcrun simctl launch --console "$device" org.example.ScrollTopCheck | tee output.log
+          grep -F 'PASS WKWebView scroll callback' output.log
