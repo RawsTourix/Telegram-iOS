@@ -91,13 +91,18 @@ jobs:
                       DispatchQueue.main.asyncAfter(deadline: .now()+0.25) { self.prepare(scroll, remaining-1) }
                       return
                   }
-                  scroll.setContentOffset(CGPoint(x: 40, y: 640), animated: false)
+                  guard remaining > 0 else { report("FAIL unstable initial position"); return }
+                  harness.webView?.evaluateJavaScript("window.scrollTo(40, 640)", completionHandler: nil)
                   DispatchQueue.main.asyncAfter(deadline: .now()+0.5) {
                       let x = scroll.contentOffset.x
                       self.report("before \(scroll.contentOffset) size \(scroll.contentSize) inset \(scroll.adjustedContentInset)")
-                      guard scroll.contentOffset.y > 500 && x > 20 else { self.report("FAIL initial position"); return }
-                      self.harness.scrollToTop?()
-                      self.check(scroll, x, 100)
+                      guard scroll.contentOffset.y > 500 && x > 20 else { self.prepare(scroll, remaining-1); return }
+                      DispatchQueue.main.asyncAfter(deadline: .now()+0.5) {
+                          guard scroll.contentOffset.y > 500 && abs(scroll.contentOffset.x-x) < 1 else { self.prepare(scroll, remaining-1); return }
+                          self.report("stable before request \(scroll.contentOffset)")
+                          self.harness.scrollToTop?()
+                          self.check(scroll, x, 100)
+                      }
                   }
               }
               func check(_ scroll: UIScrollView, _ x: CGFloat, _ remaining: Int) {
